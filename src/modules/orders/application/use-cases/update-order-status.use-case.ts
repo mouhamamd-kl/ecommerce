@@ -1,5 +1,7 @@
 import { Inject, Injectable } from '@nestjs/common';
 
+import { ORDER_EVENTS, type OrderEventsPort } from '../ports/services/order-events.port.js';
+
 import { OrderStatus } from '../../domain/enums/order-status.js';
 import { PaymentMethod } from '../../domain/enums/payment-method.js';
 import { PaymentStatus } from '../../domain/enums/payment-status.js';
@@ -45,6 +47,9 @@ export class UpdateOrderStatusUseCase {
 
         @Inject(ORDER_NOTIFICATION)
         private readonly notification: NotificationPort,
+
+        @Inject(ORDER_EVENTS)
+        private readonly events: OrderEventsPort,
     ) {}
 
     async execute(input: UpdateOrderStatusInput): Promise<OrderOutput> {
@@ -123,7 +128,12 @@ export class UpdateOrderStatusUseCase {
                 currentOrder.updatePaymentStatus(PaymentStatus.paid);
             }
 
-            return this.orderRepository.save(transaction, currentOrder);
+            const savedOrder = await this.orderRepository.save(
+                transaction,
+                currentOrder,
+            );
+            await this.events.updated(transaction, savedOrder);
+            return savedOrder;
         });
 
         const output = OrderOutputMapper.toOutput(order);

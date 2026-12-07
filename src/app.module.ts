@@ -25,7 +25,8 @@ import { APP_GUARD } from '@nestjs/core';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { PerformanceModule } from './performance/performance.module.js';
 import { databaseOptions } from './database/database-options.js';
-import { AsyncEventsModule } from './async-events/async-events.module.js';
+import { OutboxWorkerModule } from './commands/outbox-worker.module.js';
+import { MetricsModule } from './metrics/metrics.module.js';
 @Module({
   imports: [
     TypeOrmModule.forRootAsync({
@@ -37,7 +38,7 @@ import { AsyncEventsModule } from './async-events/async-events.module.js';
       isGlobal: true,
     }),
     PerformanceModule,
-    AsyncEventsModule,
+    OutboxWorkerModule,
     UsersModule,
     ProductsModule,
     OrdersModule,
@@ -53,6 +54,7 @@ import { AsyncEventsModule } from './async-events/async-events.module.js';
         limit: Number(process.env.HTTP_RATE_LIMIT || 100),
       },
     ]),
+    MetricsModule,
   ],
   controllers: [AppController],
   providers: [

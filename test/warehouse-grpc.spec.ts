@@ -42,6 +42,8 @@ import { Product } from '../src/modules/products/domain/entities/product.entity.
 import { GetProductUseCase } from '../src/modules/products/application/use-cases/get-product.use-case.js';
 import { ProductInventoryGrpcAdapter } from '../src/modules/products/infrastructure/adapters/product-inventory.grpc-adapter.js';
 
+const events = { created: vi.fn(async () => {}), updated: vi.fn(async () => {}) };
+
 function orderFixture(
   status: OrderStatusType = OrderStatus.pending,
   deletedProduct = false,
@@ -112,6 +114,8 @@ describe('warehouse gRPC integration', () => {
   let config: InventoryBackendConfig;
 
   beforeEach(async () => {
+    events.created.mockReset().mockResolvedValue(undefined);
+    events.updated.mockReset().mockResolvedValue(undefined);
     records = new Map();
     reservations = new Map();
     reserveRequests = [];
@@ -515,6 +519,7 @@ describe('warehouse gRPC integration', () => {
       adapter,
       new TypeOrmOrderUnitOfWork(dataSource),
       { notifyOrderCreated: notify, notifyOrderStatusChanged: async () => {} },
+      events,
     );
     const result = await checkout.execute(1, {
       shippingAddress: 'Test address',
@@ -526,6 +531,7 @@ describe('warehouse gRPC integration', () => {
       items: [{ product_id: '1', quantity: '2' }],
     });
     expect(clearCart).toHaveBeenCalledOnce();
+    expect(events.created).toHaveBeenCalledWith(expect.any(TypeOrmOrderTransactionContext), expect.objectContaining({ id: 42 }));
     expect(notify).toHaveBeenCalledOnce();
   });
 
@@ -584,6 +590,7 @@ describe('warehouse gRPC integration', () => {
           notifyOrderCreated: notify,
           notifyOrderStatusChanged: async () => {},
         },
+        events,
       );
       await expect(
         checkout.execute(1, {
@@ -625,6 +632,7 @@ describe('warehouse gRPC integration', () => {
       new InventoryGrpcAdapter(client),
       new TypeOrmOrderUnitOfWork(dataSource),
       { notifyOrderCreated: notify, notifyOrderStatusChanged: async () => {} },
+      events,
     );
     await expect(
       checkout.execute(1, {
@@ -632,6 +640,27 @@ describe('warehouse gRPC integration', () => {
         paymentMethod: PaymentMethod.cashOnDelivery,
       }),
     ).rejects.toBe(failure);
+    expect([...reservations.values()][0].status).toBe('released');
+    expect(notify).not.toHaveBeenCalled();
+    expect(events.created).not.toHaveBeenCalled();
+  });
+
+  it('compensates the warehouse reservation if the transactional outbox write fails', async () => {
+    const failure = new Error('outbox write failed');
+    events.created.mockRejectedValueOnce(failure);
+    const notify = vi.fn(async () => {});
+    const dataSource = {
+      transaction: async (work: (manager: EntityManager) => Promise<unknown>) => work(manager),
+    } as unknown as DataSource;
+    const checkout = new CreateOrderUseCase(
+      { save: async () => orderFixture() } as unknown as OrderRepositoryPort,
+      { getItemsForCheckout: async () => [{ productId: 1, quantity: 2 }], clearCart: async () => {} },
+      { findActiveByIds: async () => [{ id: 1, name: 'Product 1', price: 10 }] },
+      new InventoryGrpcAdapter(client), new TypeOrmOrderUnitOfWork(dataSource),
+      { notifyOrderCreated: notify, notifyOrderStatusChanged: async () => {} }, events,
+    );
+    await expect(checkout.execute(1, { shippingAddress: 'Test address', paymentMethod: PaymentMethod.cashOnDelivery })).rejects.toBe(failure);
+    expect(events.created).toHaveBeenCalledOnce();
     expect([...reservations.values()][0].status).toBe('released');
     expect(notify).not.toHaveBeenCalled();
   });
@@ -670,12 +699,14 @@ describe('warehouse gRPC integration', () => {
               adapter,
               unitOfWork,
               notification,
+              events,
             ).execute({ orderId: 42, customerId: 1 })
           : await new UpdateOrderStatusUseCase(
               orders,
               adapter,
               unitOfWork,
               notification,
+              events,
             ).execute({ orderId: 42, status: OrderStatus.delivered });
       expect(result.status).toBe(
         action === 'cancel' ? OrderStatus.cancelled : OrderStatus.delivered,

@@ -1,5 +1,56 @@
 
+x-app-env: &app-env
+  NODE_ENV: production
+  PORT: 3000
+  DB_HOST: postgres
+  DB_PORT: 5432
+  DB_USERNAME: ${DB_USERNAME:-postgres}
+  DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+  DB_DATABASE: ${DB_DATABASE:-ecommerce}
+  DB_READ_REPLICA_ENABLED: ${DB_READ_REPLICA_ENABLED:-true}
+  DB_REPLICA_HOST: postgres-replica
+  DB_REPLICA_PORT: 5432
+  CATALOG_CACHE_ENABLED: ${CATALOG_CACHE_ENABLED:-true}
+  CATALOG_CACHE_TTL_SECONDS: ${CATALOG_CACHE_TTL_SECONDS:-30}
+  REDIS_URL: redis://redis:6379
+  CUSTOMER_JWT_SECRET: ${CUSTOMER_JWT_SECRET:?Set CUSTOMER_JWT_SECRET in ..env}
+  ADMIN_JWT_SECRET: ${ADMIN_JWT_SECRET:?Set ADMIN_JWT_SECRET in ..env}
+  INVENTORY_DRIVER: ${INVENTORY_DRIVER:-grpc}
+  WAREHOUSE_GRPC_URL: warehouse:50051
+  WAREHOUSE_GRPC_TIMEOUT_MS: ${WAREHOUSE_GRPC_TIMEOUT_MS:-3000}
+  ASYNC_EVENTS_ENABLED: ${ASYNC_EVENTS_ENABLED:-true}
+  RABBITMQ_URL: amqp://${RABBITMQ_USERNAME:-ecommerce}:${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD in ..env}@rabbitmq:5672
+  EMAIL_RETRY_DELAY_MS: ${EMAIL_RETRY_DELAY_MS:-5000}
+  PUSHER_APP_ID: ${PUSHER_APP_ID:-ecommerce}
+  PUSHER_APP_KEY: ${PUSHER_APP_KEY:-ecommerce-local}
+  PUSHER_APP_SECRET: ${PUSHER_APP_SECRET:?Set PUSHER_APP_SECRET in .env}
+  PUSHER_HOST: soketi
+  PUSHER_PORT: 6001
+  PUSHER_PUBLIC_HOST: ${PUSHER_PUBLIC_HOST:-localhost}
+  PUSHER_PUBLIC_PORT: ${PUSHER_PUBLIC_PORT:-6001}
+  PUSHER_PUBLIC_TLS: ${PUSHER_PUBLIC_TLS:-false}
+
 services:
+  haproxy:
+    image: haproxy:2.9-alpine
+    restart: unless-stopped
+    ports:
+      - "3000:80"
+      - "8404:8404"
+    volumes:
+      - ./haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    depends_on:
+      - app-1
+      - app-2
+      - app-3
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/api/v1/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - default
+
   postgres:
     image: postgres:17
     command: ["postgres", "-c", "wal_level=replica", "-c", "max_wal_senders=10", "-c", "wal_keep_size=256MB", "-c", "shared_preload_libraries=pg_stat_statements"]
@@ -19,14 +70,16 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
-
-  app:
+  app-1: &app-base
     image: ecommerce-app:latest
     build:
       context: .
       dockerfile: Dockerfile
     restart: unless-stopped
-    environment:
+    cpus: 2.0
+    mem_limit: 1024m
+    environment: &app-env
+      INSTANCE_NAME: app-1-high
       NODE_ENV: production
       PORT: 3000
       DB_HOST: postgres
@@ -56,8 +109,6 @@ services:
       PUSHER_PUBLIC_HOST: ${PUSHER_PUBLIC_HOST:-localhost}
       PUSHER_PUBLIC_PORT: ${PUSHER_PUBLIC_PORT:-6001}
       PUSHER_PUBLIC_TLS: ${PUSHER_PUBLIC_TLS:-false}
-    ports:
-      - "3000:3000"
     depends_on:
       postgres:
         condition: service_healthy
@@ -70,6 +121,23 @@ services:
     networks:
       - default
       - warehouse
+
+  app-2:
+    <<: *app-base
+    cpus: 1.0
+    mem_limit: 512m
+    environment:
+      <<: *app-env
+      INSTANCE_NAME: app-2-medium
+
+  app-3:
+    <<: *app-base
+    cpus: 0.5
+    mem_limit: 256m
+    environment:
+      <<: *app-env
+      INSTANCE_NAME: app-3-low
+
 
   replication-setup:
     image: postgres:17
@@ -132,8 +200,8 @@ services:
       RABBITMQ_DEFAULT_USER: ${RABBITMQ_USERNAME:-ecommerce}
       RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD in .env}
     ports:
-      - "127.0.0.1:5672:5672"
-      - "127.0.0.1:15672:15672"
+      - "127.0.0.1:${RABBITMQ_PORT:-5673}:5672"
+      - "127.0.0.1:${RABBITMQ_MANAGEMENT_PORT:-15673}:15672"
     volumes:
       - rabbitmq_data:/var/lib/rabbitmq
     healthcheck:
@@ -141,6 +209,7 @@ services:
       interval: 5s
       timeout: 5s
       retries: 20
+
 
   soketi:
     image: quay.io/soketi/soketi:1.6-16-alpine
@@ -175,14 +244,19 @@ services:
       timeout: 5s
       retries: 10
 
+  # ... keep postgres, replication-setup, postgres-replica, redis, rabbitmq, soketi, mailpit ...
+
   email-worker:
     image: ecommerce-app:latest
     build:
       context: .
       dockerfile: Dockerfile
-    command: ["node", "dist/async-events/email-worker.js"]
+    command: ["node", "dist/commands/email-worker.js"]
     restart: unless-stopped
     stop_grace_period: 30s
+    # Run 3 parallel RabbitMQ consumers
+    deploy:
+      replicas: 3
     environment:
       DB_HOST: postgres
       DB_PORT: 5432
@@ -216,6 +290,48 @@ services:
       timeout: 5s
       start_period: 15s
       retries: 10
+
+  # email-worker:
+  #   image: ecommerce-app:latest
+  #   build:
+  #     context: .
+  #     dockerfile: Dockerfile
+  #   command: ["node", "dist/commands/email-worker.js"]
+  #   restart: unless-stopped
+  #   stop_grace_period: 30s
+  #   environment:
+  #     DB_HOST: postgres
+  #     DB_PORT: 5432
+  #     DB_USERNAME: ${DB_USERNAME:-postgres}
+  #     DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+  #     DB_DATABASE: ${DB_DATABASE:-ecommerce}
+  #     RABBITMQ_URL: amqp://${RABBITMQ_USERNAME:-ecommerce}:${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD in .env}@rabbitmq:5672
+  #     EMAIL_TRANSPORT: ${EMAIL_TRANSPORT:-mailpit}
+  #     EMAIL_MAX_ATTEMPTS: ${EMAIL_MAX_ATTEMPTS:-4}
+  #     EMAIL_RETRY_DELAY_MS: ${EMAIL_RETRY_DELAY_MS:-5000}
+  #     MAILPIT_HOST: mailpit
+  #     SMTP_HOST: ${SMTP_HOST:-smtp.gmail.com}
+  #     SMTP_PORT: ${SMTP_PORT:-587}
+  #     SMTP_SECURE: ${SMTP_SECURE:-false}
+  #     SMTP_REQUIRE_TLS: ${SMTP_REQUIRE_TLS:-true}
+  #     SMTP_USER: ${SMTP_USER:-}
+  #     SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+  #     SMTP_FROM: ${SMTP_FROM:-}
+  #     STOREFRONT_URL: ${STOREFRONT_URL:-http://localhost:5173}
+  #     MAIL_CURRENCY: ${MAIL_CURRENCY:-USD}
+  #   depends_on:
+  #     init:
+  #       condition: service_completed_successfully
+  #     rabbitmq:
+  #       condition: service_healthy
+  #     mailpit:
+  #       condition: service_healthy
+  #   healthcheck:
+  #     test: ["CMD", "node", "-e", "const fs=require('fs');process.exit(Date.now()-Number(fs.readFileSync('/tmp/order-email-worker.health','utf8'))<15000?0:1)"]
+  #     interval: 5s
+  #     timeout: 5s
+  #     start_period: 15s
+  #     retries: 10
 
   init:
     build:

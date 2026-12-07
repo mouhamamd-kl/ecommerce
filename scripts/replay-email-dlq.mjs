@@ -1,6 +1,7 @@
 // Explicit operator action after fixing SMTP. Never purge the DLQ.
 import amqp from 'amqplib';
-import { declareEmailTopology, MQ, publishConfirmed } from '../dist/async-events/rabbitmq.js';
+import { declareEmailTopology, MQ } from '../dist/integrations/rabbitmq/email-topology.js';
+import { publishConfirmed } from '../dist/integrations/rabbitmq/publish-confirmed.js';
 process.loadEnvFile('.env');
 const count = Number(process.argv[2] || 1);
 if (!Number.isInteger(count) || count < 1 || count > 100) throw new Error('Choose a replay count between 1 and 100.');

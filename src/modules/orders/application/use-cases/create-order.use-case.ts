@@ -1,5 +1,7 @@
 import { Inject, Injectable } from '@nestjs/common';
 
+import { ORDER_EVENTS, type OrderEventsPort } from '../ports/services/order-events.port.js';
+
 import { Order } from '../../domain/entities/order.entity.js';
 import { OrderItem } from '../../domain/entities/order-item.entity.js';
 
@@ -65,6 +67,9 @@ export class CreateOrderUseCase {
 
         @Inject(ORDER_NOTIFICATION)
         private readonly notification: NotificationPort,
+
+        @Inject(ORDER_EVENTS)
+        private readonly events: OrderEventsPort,
     ) {}
 
     async execute(
@@ -216,6 +221,7 @@ export class CreateOrderUseCase {
 
             await this.cartCheckout.clearCart(transaction, customerId);
 
+            await this.events.created(transaction, savedOrder);
             return savedOrder;
         });
 

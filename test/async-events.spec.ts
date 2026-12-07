@@ -1,30 +1,63 @@
+import 'reflect-metadata';
 import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { ConfigService } from '@nestjs/config';
 import type { EntityManager, DataSource } from 'typeorm';
 import type { ConfirmChannel } from 'amqplib';
-import type { Pool } from 'pg';
-import type { Transporter } from 'nodemailer';
-import type SMTPTransport from 'nodemailer/lib/smtp-transport/index.js';
-import { RealtimeService } from '../src/async-events/realtime.service.js';
+import { AuthorizeOrderChannelUseCase } from '../src/modules/orders/application/use-cases/authorize-order-channel.use-case.js';
+import { PusherClient } from '../src/integrations/pusher/pusher.client.js';
+import type { OrderRepositoryPort } from '../src/modules/orders/application/ports/repositories/order-repository.port.js';
+import { emailTransport } from '../src/integrations/mail/mail-transport.js';
 import {
-  deliverEmail,
-  emailTransport,
-  parseEmailJob,
-} from '../src/async-events/email-delivery.js';
-import { enqueueOrderEvents } from '../src/async-events/order-event-outbox.js';
-import { publishConfirmed } from '../src/async-events/rabbitmq.js';
-import type { OrderOrmEntity } from '../src/modules/orders/infrastructure/persistence/entities/order.orm-entity.js';
+  parseOrderCreated as parseEmailJob,
+  type OrderCreatedV1,
+} from '../src/events/orders/order-created.v1.js';
+import { OrderEventsOutboxAdapter } from '../src/modules/orders/infrastructure/messaging/order-events-outbox.adapter.js';
+import { TypeOrmOrderTransactionContext } from '../src/modules/orders/infrastructure/persistence/typeorm-order-transaction-context.js';
+import { OutboxWriter } from '../src/core/outbox/outbox-writer.service.js';
+import { publishConfirmed } from '../src/integrations/rabbitmq/publish-confirmed.js';
+import { SendOrderConfirmationUseCase } from '../src/modules/notifications/application/use-cases/send-order-confirmation.use-case.js';
+import { EmailDeliveryTypeOrmRepository } from '../src/modules/notifications/infrastructure/persistence/email-delivery.typeorm-repository.js';
+import { orderConfirmationTemplate } from '../src/modules/notifications/infrastructure/templates/order-confirmation.template.js';
+import type { Order } from '../src/modules/orders/domain/entities/order.entity.js';
+import type { MailSenderPort } from '../src/modules/notifications/application/ports/mail-sender.port.js';
+
+async function capture(manager: EntityManager, order: Order, created: boolean) {
+  const adapter = new OrderEventsOutboxAdapter(new OutboxWriter());
+  return adapter[created ? 'created' : 'updated'](
+    new TypeOrmOrderTransactionContext(manager),
+    order,
+  );
+}
+function deliverEmail(
+  db: DataSource,
+  send: MailSenderPort['send'],
+  _from: string,
+  job: OrderCreatedV1,
+) {
+  return new SendOrderConfirmationUseCase(
+    new EmailDeliveryTypeOrmRepository(db),
+    { send },
+    {
+      render: (payload) =>
+        orderConfirmationTemplate(payload, 'USD', 'http://localhost:5173'),
+    },
+  ).execute(job);
+}
 
 describe('private order channels', () => {
   function service(owner = 7) {
-    const query = vi.fn(async () => [{ user_id: owner }]);
+    const query = vi.fn(async (customerId: number) =>
+      customerId === owner ? { id: 12 } : null,
+    );
     return {
       query,
-      realtime: new RealtimeService(
-        new ConfigService({ PUSHER_APP_SECRET: 'unit-test-secret' }),
-        { query } as unknown as DataSource,
+      realtime: new AuthorizeOrderChannelUseCase(
+        { findByIdForCustomer: query } as unknown as OrderRepositoryPort,
+        new PusherClient(
+          new ConfigService({ PUSHER_APP_SECRET: 'unit-test-secret' }),
+        ),
       ),
     };
   }
@@ -32,7 +65,7 @@ describe('private order channels', () => {
     const { realtime, query } = service();
     expect(
       (
-        await realtime.authorize(
+        await realtime.execute(
           { id: 1, role: 'admin' },
           'private-admin.orders',
           '1.2',
@@ -40,7 +73,7 @@ describe('private order channels', () => {
       ).auth,
     ).toMatch(/^ecommerce-local:/);
     await expect(
-      realtime.authorize(
+      realtime.execute(
         { id: 7, role: 'customer' },
         'private-admin.orders',
         '1.2',
@@ -52,7 +85,7 @@ describe('private order channels', () => {
     const { realtime } = service();
     expect(
       (
-        await realtime.authorize(
+        await realtime.execute(
           { id: 7, role: 'customer' },
           'private-orders.12',
           '1.2',
@@ -60,25 +93,17 @@ describe('private order channels', () => {
       ).auth,
     ).toBeTruthy();
     await expect(
-      realtime.authorize(
-        { id: 8, role: 'customer' },
-        'private-orders.12',
-        '1.2',
-      ),
+      realtime.execute({ id: 8, role: 'customer' }, 'private-orders.12', '1.2'),
     ).rejects.toMatchObject({ status: 403 });
     await expect(
-      realtime.authorize({ id: 1, role: 'admin' }, 'private-orders.12', '1.2'),
+      realtime.execute({ id: 1, role: 'admin' }, 'private-orders.12', '1.2'),
     ).rejects.toMatchObject({ status: 403 });
   });
   it('rejects nonexistent, arbitrary, and unsafe order channel names', async () => {
     const { realtime, query } = service();
-    query.mockResolvedValueOnce([]);
+    query.mockResolvedValueOnce(null);
     await expect(
-      realtime.authorize(
-        { id: 7, role: 'customer' },
-        'private-orders.99',
-        '1.2',
-      ),
+      realtime.execute({ id: 7, role: 'customer' }, 'private-orders.99', '1.2'),
     ).rejects.toMatchObject({ status: 403 });
     for (const channel of [
       'public-orders.1',
@@ -86,7 +111,7 @@ describe('private order channels', () => {
       'private-orders.9007199254740993',
     ]) {
       await expect(
-        realtime.authorize({ id: 7, role: 'customer' }, channel, '1.2'),
+        realtime.execute({ id: 7, role: 'customer' }, channel, '1.2'),
       ).rejects.toMatchObject({ status: 403 });
     }
     expect(query).toHaveBeenCalledTimes(1);
@@ -100,11 +125,39 @@ describe('transactional order event capture', () => {
     status: 'pending',
     total: 12.5,
     updatedAt: new Date('2026-11-16T10:00:00Z'),
-  } as OrderOrmEntity;
+  } as Order;
+  it('rejects outbox writes outside an active business transaction', async () => {
+    const query = vi.fn();
+    await expect(
+      new OutboxWriter().append({ query } as unknown as EntityManager, [
+        { id: randomUUID(), kind: 'email', payload: {} },
+      ]),
+    ).rejects.toThrow('active business transaction');
+    expect(query).not.toHaveBeenCalled();
+  });
+  it('fails the order transaction when the customer cannot be loaded', async () => {
+    const query = vi.fn(async () => []);
+    await expect(
+      capture(
+        {
+          query,
+          queryRunner: { isTransactionActive: true },
+        } as unknown as EntityManager,
+        order,
+        true,
+      ),
+    ).rejects.toThrow('customer');
+    expect(query).toHaveBeenCalledTimes(1);
+  });
   it('records an email and two restricted broadcasts through the supplied transaction manager', async () => {
-    const query = vi.fn(async () => [{ email: 'owner@example.test' }]);
-    await enqueueOrderEvents(
-      { query } as unknown as EntityManager,
+    const query = vi.fn(async (_sql: string, _params?: unknown[]) => [
+      { email: 'owner@example.test' },
+    ]);
+    await capture(
+      {
+        query,
+        queryRunner: { isTransactionActive: true },
+      } as unknown as EntityManager,
       order,
       true,
     );
@@ -125,9 +178,12 @@ describe('transactional order event capture', () => {
     expect(JSON.stringify(broadcasts)).not.toContain('owner@example.test');
   });
   it('does not create another confirmation email for status changes', async () => {
-    const query = vi.fn(async () => []);
-    await enqueueOrderEvents(
-      { query } as unknown as EntityManager,
+    const query = vi.fn(async (_sql: string, _params?: unknown[]) => []);
+    await capture(
+      {
+        query,
+        queryRunner: { isTransactionActive: true },
+      } as unknown as EntityManager,
       order,
       false,
     );
@@ -151,23 +207,35 @@ describe('SMTP delivery and broker redelivery', () => {
     const statements: string[] = [];
     const query = vi.fn(async (sql: string) => {
       statements.push(sql);
-      return {
-        rowCount: sql.startsWith('SELECT event_id') && alreadySent ? 1 : 0,
-      };
+      return sql.startsWith('SELECT event_id') && alreadySent
+        ? [{ event_id: job.eventId }]
+        : [];
     });
     const release = vi.fn();
     const pool = {
-      connect: async () => ({ query, release }),
-    } as unknown as Pool;
+      transaction: async (
+        work: (manager: EntityManager) => Promise<unknown>,
+      ) => {
+        statements.push('BEGIN');
+        try {
+          const result = await work({ query } as unknown as EntityManager);
+          statements.push('COMMIT');
+          return result;
+        } catch (error) {
+          statements.push('ROLLBACK');
+          throw error;
+        } finally {
+          release();
+        }
+      },
+    } as unknown as DataSource;
     const sendMail = vi.fn(async () => ({
       accepted: ['owner@example.test'],
       messageId: 'test-message',
     }));
     return {
       pool,
-      transport: {
-        sendMail,
-      } as unknown as Transporter<SMTPTransport.SentMessageInfo>,
+      transport: sendMail,
       sendMail,
       statements,
       release,

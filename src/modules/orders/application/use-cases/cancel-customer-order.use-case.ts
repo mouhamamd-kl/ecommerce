@@ -1,5 +1,7 @@
 import { Inject, Injectable } from '@nestjs/common';
 
+import { ORDER_EVENTS, type OrderEventsPort } from '../ports/services/order-events.port.js';
+
 import { OrderStatus } from '../../domain/enums/order-status.js';
 
 import { CancelOrderInput } from '../contracts/inputs/cancel-order.input.js';
@@ -45,6 +47,9 @@ export class CancelCustomerOrderUseCase {
 
         @Inject(ORDER_NOTIFICATION)
         private readonly notification: NotificationPort,
+
+        @Inject(ORDER_EVENTS)
+        private readonly events: OrderEventsPort,
     ) {}
 
     async execute(input: CancelOrderInput): Promise<OrderOutput> {
@@ -107,7 +112,12 @@ export class CancelCustomerOrderUseCase {
                 input.orderId,
             );
 
-            return this.orderRepository.save(transaction, currentOrder);
+            const savedOrder = await this.orderRepository.save(
+                transaction,
+                currentOrder,
+            );
+            await this.events.updated(transaction, savedOrder);
+            return savedOrder;
         });
 
         const output = OrderOutputMapper.toOutput(order);

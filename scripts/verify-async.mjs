@@ -5,7 +5,9 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import pg from 'pg';
-import { EmailPublisher, MQ } from '../dist/async-events/rabbitmq.js';
+import { declareEmailTopology, MQ } from '../dist/integrations/rabbitmq/email-topology.js';
+import { publishConfirmed } from '../dist/integrations/rabbitmq/publish-confirmed.js';
+import amqp from 'amqplib';
 
 process.loadEnvFile('.env');
 const base = 'http://127.0.0.1:3000/api/v1';
@@ -30,7 +32,7 @@ async function request(path, { token, method = 'GET', body, status = 200 } = {})
   return result.data;
 }
 async function queue(name) {
-  const response = await fetch(`http://127.0.0.1:15672/api/queues/%2F/${encodeURIComponent(name)}`, {
+  const response = await fetch(`http://127.0.0.1:${process.env.RABBITMQ_MANAGEMENT_PORT || 15673}/api/queues/%2F/${encodeURIComponent(name)}`, {
     headers: { Authorization: `Basic ${Buffer.from(`${process.env.RABBITMQ_USERNAME}:${process.env.RABBITMQ_PASSWORD}`).toString('base64')}` },
     signal: AbortSignal.timeout(3000),
   });
@@ -117,8 +119,14 @@ try {
   pass('worker restart delivers the queued email; broker restart preserves it too');
 
   const [captured] = (await db.query("SELECT id, payload FROM order_outbox WHERE kind='email' AND payload->>'orderId'=$1", [String(first.order.id)])).rows;
-  const publisher = new EmailPublisher(process.env.RABBITMQ_URL, Number(process.env.EMAIL_RETRY_DELAY_MS || 5000));
-  try { await publisher.publish(captured.id, captured.payload); } finally { await publisher.close(); }
+  const publisher = await amqp.connect(process.env.RABBITMQ_URL);
+  try {
+    const channel = await publisher.createConfirmChannel();
+    await declareEmailTopology(channel, Number(process.env.EMAIL_RETRY_DELAY_MS || 5000));
+    await publishConfirmed(channel, MQ.exchange, MQ.routingKey, Buffer.from(JSON.stringify(captured.payload)), {
+      messageId: captured.id, contentType: 'application/json', type: 'order.created', headers: { 'x-attempt': 1 },
+    });
+  } finally { await publisher.close(); }
   await sleep(2000);
   assert.equal((await db.query('SELECT count(*)::int count FROM order_email_deliveries WHERE order_id=$1', [first.order.id])).rows[0].count, 1);
   const inbox = await (await fetch('http://127.0.0.1:8025/api/v1/messages?limit=500')).json();

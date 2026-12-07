@@ -1,3 +1,12 @@
+import { OutboxModule } from '../../core/outbox/outbox.module.js';
+import { PusherModule } from '../../integrations/pusher/pusher.module.js';
+import { PusherClient } from '../../integrations/pusher/pusher.client.js';
+import { ORDER_EVENTS } from './application/ports/services/order-events.port.js';
+import { ORDER_REALTIME } from './application/ports/services/order-realtime.port.js';
+import { AuthorizeOrderChannelUseCase } from './application/use-cases/authorize-order-channel.use-case.js';
+import { OrderEventsOutboxAdapter } from './infrastructure/messaging/order-events-outbox.adapter.js';
+import { OrderRealtimeDeliveryHandler } from './infrastructure/messaging/order-realtime-delivery.handler.js';
+import { OrderRealtimeController } from './infrastructure/http/controllers/order-realtime.controller.js';
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 
@@ -56,12 +65,19 @@ import { OrderInventoryReservationOrmEntity } from './infrastructure/persistence
       OrderInventoryReservationOrmEntity,
     ]),
     NotificationsModule,
+    OutboxModule,
+    PusherModule,
     WarehouseGrpcModule,
   ],
 
-  controllers: [OrdersController, AdminOrdersController],
+  controllers: [OrdersController, AdminOrdersController, OrderRealtimeController],
 
   providers: [
+    OrderEventsOutboxAdapter,
+    { provide: ORDER_EVENTS, useExisting: OrderEventsOutboxAdapter },
+    { provide: ORDER_REALTIME, useExisting: PusherClient },
+    AuthorizeOrderChannelUseCase,
+    OrderRealtimeDeliveryHandler,
     // Repository implementation and port binding
     OrderTypeOrmRepository,
     {
@@ -117,6 +133,6 @@ import { OrderInventoryReservationOrmEntity } from './infrastructure/persistence
     CancelCustomerOrderUseCase,
   ],
 
-  exports: [ORDER_REPOSITORY],
+  exports: [ORDER_REPOSITORY, OrderRealtimeDeliveryHandler],
 })
 export class OrdersModule {}

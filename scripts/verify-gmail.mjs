@@ -5,8 +5,8 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import pg from 'pg';
 import amqp from 'amqplib';
-import { emailTransport } from '../dist/async-events/email-delivery.js';
-import { MQ } from '../dist/async-events/rabbitmq.js';
+import { emailTransport } from '../dist/integrations/mail/mail-transport.js';
+import { MQ } from '../dist/integrations/rabbitmq/email-topology.js';
 
 process.loadEnvFile('.env');
 assert.ok(process.env.SMTP_USER && process.env.SMTP_PASSWORD, 'Fill SMTP_USER and SMTP_PASSWORD in .env.');

@@ -194,12 +194,34 @@ services keep running.
 
 ## Asynchronous confirmation emails and live orders (requirement 4)
 
-Compose includes RabbitMQ (`localhost:15672` management UI), Soketi
+Compose includes RabbitMQ (`localhost:5673` AMQP, `localhost:15673` management UI), Soketi
 (`localhost:6001`), Mailpit (`localhost:8025` local inbox), and an independent
 `email-worker`. Set the new RabbitMQ/Pusher secrets from `.env.example` in your
 ignored `.env`. Orders and side-effect events commit atomically in a PostgreSQL
 outbox; a background dispatcher publishes durable email jobs and private live
 events. Worker downtime or SMTP failures do not make checkout wait for email.
+
+The RabbitMQ host ports can be changed with `RABBITMQ_PORT` and
+`RABBITMQ_MANAGEMENT_PORT` in `.env`. If the AMQP port changes, update the port
+in `RABBITMQ_URL` for commands run on the host as well. Containers connect to
+`rabbitmq:5672` regardless of the host mapping. On Windows, if Docker reports
+that binding port `5672` is forbidden, use an available host port such as `5673`.
+
+Order use cases explicitly append delivery records inside the order transaction
+through `OrderEventsPort`. The adapter lives in `modules/orders/infrastructure/messaging`;
+the shared storage and dispatcher live in `core/outbox`. `OutboxModule` only provides
+storage; `commands/outbox-worker.module.ts`, imported by the API, explicitly starts
+the dispatcher and registers the email and realtime delivery handlers. Existing
+`order_outbox` rows, queue names, message formats, and `/realtime` routes are retained.
+
+The separate email process starts at `commands/email-worker.ts` with
+`EmailWorkerModule`, using a Nest application context without importing the HTTP
+application. Its consumer delegates to the notifications confirmation use case,
+delivery repository, and mail sender. RabbitMQ, SMTP, and Pusher clients live under
+`integrations`. Run it locally after building with `npm run worker:email`, or use
+the Compose `email-worker` service. Shutdown cancels consumption, drains active
+delivery, then closes connections. SMTP acceptance and receipt persistence remain
+separate operations, so a crash between them can still produce a duplicate email.
 
 Set `EMAIL_TRANSPORT=smtp` with Gmail app-password credentials to send real
 confirmations, or `mailpit` for local testing. Both the admin dashboard and each

@@ -14,7 +14,7 @@
     "start:dev": "nest start --watch",
     "start:debug": "nest start --debug --watch",
     "start:prod": "node dist/main",
-    "worker:email": "node --env-file=.env dist/async-events/email-worker.js",
+    "worker:email": "node --env-file=.env dist/commands/email-worker.js",
     "async:verify": "node scripts/verify-async.mjs",
     "email:replay-dlq": "node scripts/replay-email-dlq.mjs",
     "email:verify-gmail": "node scripts/verify-gmail.mjs",
